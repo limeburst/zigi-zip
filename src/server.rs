@@ -22,6 +22,8 @@ use tokio_util::io::ReaderStream;
 
 use minijinja::context;
 
+mod chunked;
+
 use crate::{
     cache::DiskCache, config::Config, links, passwd, paste, session, shortcode, storage::Storage,
     templates, wordlist,
@@ -35,6 +37,8 @@ struct AppState {
     store: Storage,
     /// Local copies of recently uploaded and served files; None when off.
     cache: Option<DiskCache>,
+    /// Uploads in pieces that a request is adding to right now.
+    uploading: chunked::Busy,
 }
 
 pub async fn run(cfg: Config, pool: PgPool) -> Result<()> {
@@ -54,6 +58,7 @@ pub async fn run(cfg: Config, pool: PgPool) -> Result<()> {
         cfg: Arc::new(cfg.clone()),
         pool,
         pastes: paste::Registry::default(),
+        uploading: chunked::Busy::default(),
     };
     tokio::spawn(purge_expired(state.clone()));
     let app = Router::new()
@@ -65,6 +70,16 @@ pub async fn run(cfg: Config, pool: PgPool) -> Result<()> {
                 .post(upload)
                 .layer(DefaultBodyLimit::disable()),
         )
+        .route("/uploaded", get(uploaded))
+        .route("/uploads", axum::routing::post(chunked::start))
+        .route(
+            "/uploads/:id",
+            get(chunked::status)
+                .put(chunked::piece)
+                .delete(chunked::cancel)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route("/uploads/:id/finish", axum::routing::post(chunked::finish))
         .route("/code", get(to_front).post(create_paste))
         .route(
             "/api/files",
@@ -1737,27 +1752,32 @@ fn expiry_choice(v: &str) -> std::result::Result<Option<At>, String> {
     Ok(Some(chrono::Utc::now() + chrono::Duration::seconds(secs)))
 }
 
+/// The front page's upload without script: one or more files in one form.
+/// (With script, the page uploads each in pieces, chunked.rs, and then
+/// shows them with `uploaded`.)
 async fn upload(State(st): State<AppState>, headers: HeaderMap, mut mp: Multipart) -> Response {
     let mut password = String::new();
     let mut expires = String::new();
-    let mut spooled: Option<Spooled> = None;
+    let mut spooled: Vec<Spooled> = Vec::new();
 
     while let Ok(Some(mut field)) = mp.next_field().await {
         match field.name().unwrap_or("") {
             "password" => password = field.text().await.unwrap_or_default(),
             "expires" => expires = field.text().await.unwrap_or_default(),
-            "file" => match spool(&mut field, spool_path(&st), None).await {
-                Ok(s) => {
-                    if let Some(old) = spooled.replace(s) {
-                        let _ = tokio::fs::remove_file(&old.tmp).await;
+            "file" => {
+                // A form with no file chosen still sends an empty, nameless part.
+                if field.file_name().unwrap_or("").is_empty() {
+                    continue;
+                }
+                match spool(&mut field, spool_path(&st), None).await {
+                    Ok(s) => spooled.push(s),
+                    Err(SpoolError::Io(m)) => {
+                        discard_all(&spooled).await;
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, m);
                     }
+                    Err(SpoolError::TooLarge) => unreachable!("no cap"),
                 }
-                Err(SpoolError::Io(m)) => {
-                    discard(&spooled).await;
-                    return err(StatusCode::INTERNAL_SERVER_ERROR, m);
-                }
-                Err(SpoolError::TooLarge) => unreachable!("no cap"),
-            },
+            }
             _ => {}
         }
     }
@@ -1765,26 +1785,26 @@ async fn upload(State(st): State<AppState>, headers: HeaderMap, mut mp: Multipar
     let auth = match authenticate(&st, &headers, &password).await {
         Ok(Some(a)) => a,
         Ok(None) => {
-            discard(&spooled).await;
+            discard_all(&spooled).await;
             return front_unauthorized(!password.is_empty());
         }
         Err(e) => {
-            discard(&spooled).await;
+            discard_all(&spooled).await;
             return err(StatusCode::INTERNAL_SERVER_ERROR, format!("auth: {e}"));
         }
     };
-    let Some(s) = spooled else {
+    if spooled.is_empty() {
         let page = front(
             StatusCode::BAD_REQUEST,
             context! { error => "choose a file to upload", signed_in => auth.label },
         );
         return session::with_cookie(page, auth.set_cookie);
-    };
+    }
 
     let expires_at = match expiry_choice(&expires) {
         Ok(at) => at,
         Err(m) => {
-            let _ = tokio::fs::remove_file(&s.tmp).await;
+            discard_all(&spooled).await;
             let page = front(
                 StatusCode::BAD_REQUEST,
                 context! { error => m, signed_in => auth.label },
@@ -1799,21 +1819,129 @@ async fn upload(State(st): State<AppState>, headers: HeaderMap, mut mp: Multipar
         via_link: false,
         expires_at,
     };
-    let code = match store_spooled(&st, s, &who).await {
-        Ok(c) => c,
-        Err((status, msg)) => return err(status, msg),
-    };
-
-    let url = format!("{}/{}", st.cfg.base_url.trim_end_matches('/'), code);
-    let qr_svg = qr_svg(&url).unwrap_or_default();
-    let page = front(
-        StatusCode::OK,
-        context! {
-            signed_in => auth.label, result_kind => "uploaded", result_url => url, qr_svg => qr_svg,
-            result_code => code, result_expires => expires_at.map(when),
-        },
-    );
+    let mut codes = Vec::new();
+    let mut failed = None;
+    let mut rest = spooled.into_iter();
+    for s in rest.by_ref() {
+        match store_spooled(&st, s, &who).await {
+            Ok(c) => codes.push(c),
+            Err((_, msg)) => {
+                failed = Some(msg);
+                break;
+            }
+        }
+    }
+    for s in rest {
+        let _ = tokio::fs::remove_file(&s.tmp).await;
+    }
+    let page = uploaded_page(&st, auth.id, &auth.label, &codes, failed.as_deref()).await;
     session::with_cookie(page, auth.set_cookie)
+}
+
+async fn discard_all(spooled: &[Spooled]) {
+    for s in spooled {
+        let _ = tokio::fs::remove_file(&s.tmp).await;
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadedQuery {
+    /// Short codes, comma-separated, in the order they were uploaded.
+    #[serde(default)]
+    codes: String,
+    /// Why the batch stopped short, if it did.
+    #[serde(default)]
+    error: String,
+}
+
+/// The front page with the links of files just uploaded, after the page
+/// uploaded them in pieces. Shows only the signed-in browser's own files.
+async fn uploaded(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UploadedQuery>,
+) -> Response {
+    let me = match session::current(&st.pool, &headers).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return Redirect::to("/").into_response(),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("auth: {e}")),
+    };
+    let codes: Vec<String> = q
+        .codes
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .take(200)
+        .map(String::from)
+        .collect();
+    let error = q.error.trim();
+    uploaded_page(
+        &st,
+        me.id,
+        &me.label,
+        &codes,
+        (!error.is_empty()).then_some(error),
+    )
+    .await
+}
+
+/// The front page listing these uploads of `by`'s, in this order, each with
+/// its link, name and expiry; with a QR code when there is just one.
+async fn uploaded_page(
+    st: &AppState,
+    by: i64,
+    label: &str,
+    codes: &[String],
+    error: Option<&str>,
+) -> Response {
+    type Row = (String, String, i64, Option<At>);
+    let rows: Vec<Row> = match sqlx::query_as(
+        "SELECT l.short_code, f.original_name, f.size_bytes, l.expires_at
+         FROM files f JOIN links l ON l.id = f.link_id
+         WHERE l.short_code = ANY($1) AND f.uploaded_by = $2",
+    )
+    .bind(codes)
+    .bind(by)
+    .fetch_all(&st.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")),
+    };
+    let base = st.cfg.base_url.trim_end_matches('/');
+    let uploads: Vec<_> = codes
+        .iter()
+        .filter_map(|c| rows.iter().find(|r| &r.0 == c))
+        .map(|(code, name, size, expires)| {
+            context! {
+                code => code, url => format!("{base}/{code}"), name => name,
+                size => human_size(*size), expires => expires.map(when),
+            }
+        })
+        .collect();
+    let qr = match uploads.as_slice() {
+        [one] => one
+            .get_attr("url")
+            .ok()
+            .and_then(|u| u.as_str().and_then(qr_svg)),
+        _ => None,
+    };
+    let all_links = uploads
+        .iter()
+        .filter_map(|u| u.get_attr("url").ok().map(|v| v.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    front(
+        if uploads.is_empty() && error.is_some() {
+            StatusCode::BAD_GATEWAY
+        } else {
+            StatusCode::OK
+        },
+        context! {
+            signed_in => label, uploads => uploads, all_links => all_links,
+            qr_svg => qr, error => error,
+        },
+    )
 }
 
 async fn discard(s: &Option<Spooled>) {
@@ -2510,6 +2638,7 @@ async fn purge_expired(st: AppState) {
     let mut every = tokio::time::interval(std::time::Duration::from_secs(300));
     loop {
         every.tick().await;
+        chunked::purge_unfinished(&st).await;
         let codes = match links::expired(&st.pool).await {
             Ok(c) => c,
             Err(e) => {

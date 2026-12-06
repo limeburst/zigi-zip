@@ -10,7 +10,7 @@ pub const KIND_URL: &str = "url";
 /// The paths the server answers itself, which a link's code must never be,
 /// or the link would be unreachable (or shadow the page).
 const RESERVED: &[&str] = &[
-    "api", "file", "code", "admin", "signin", "signout", "my", "url",
+    "api", "file", "code", "admin", "signin", "signout", "my", "url", "docs", "uploads", "uploaded",
 ];
 
 /// Allocate a new link row with a unique short code. Starts at 3 chars and grows

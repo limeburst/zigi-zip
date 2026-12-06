@@ -89,7 +89,7 @@ progress::-moz-progress-bar { background: currentColor; }
     <p id="files-empty" class="hint">none yet</p>
     <label id="drop" tabindex="0">
       <span id="drop-text">drop files here</span>
-      <span class="hint">or click to choose</span>
+      <span class="hint">or click to choose, or paste</span>
       <input type="file" id="file-input" multiple hidden>
     </label>
     <input type="password" id="files-pw" placeholder="password" autocomplete="current-password" aria-label="password">
@@ -119,6 +119,7 @@ progress::-moz-progress-bar { background: currentColor; }
   </aside>
 </div>
 
+<script>{% include "upload.js" %}</script>
 <script>
 // Files panel. Plain script, separate from the editor module, so the list and
 // uploads keep working even if the editor's CDN modules fail to load.
@@ -259,49 +260,28 @@ progress::-moz-progress-bar { background: currentColor; }
     return (i ? n.toFixed(1) : n) + ' ' + u[i];
   }
 
-  // XHR rather than fetch: fetch can't report how much of a request body has
-  // gone out. Resolves with the status and parsed JSON; rejects on a network error.
-  // The request in flight, so cancel can abort it.
-  let current = null;
-  function send(fd, onProgress, onSent) {
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      current = xhr;
-      xhr.upload.addEventListener('progress', (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total); });
-      xhr.upload.addEventListener('load', onSent);
-      // Only if still ours: the next file's request may have started already,
-      // since load resolves (and the queue moves on) before loadend fires.
-      xhr.addEventListener('loadend', () => { if (current === xhr) current = null; });
-      xhr.addEventListener('load', () => {
-        let data = {};
-        try { data = JSON.parse(xhr.responseText); } catch (e) {}
-        resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
-      });
-      xhr.addEventListener('error', () => reject(new Error('network')));
-      xhr.addEventListener('abort', () => reject(new Error('abort')));
-      xhr.open('POST', '/' + code + '/files');
-      xhr.send(fd);
-    });
-  }
-
   // Files dropped while others are uploading join the queue; the bar covers
-  // the whole batch.
+  // the whole batch. Each goes up in pieces (upload.js).
   const queue = [];
   let uploading = false;
+  let controller = null;
   const cancelBtn = $('upload-cancel');
   // Cancel stops the file being sent and drops the ones waiting behind it.
-  cancelBtn.addEventListener('click', () => { if (current) current.abort(); });
+  cancelBtn.addEventListener('click', () => { if (controller) controller.abort(); });
   async function uploadAll(files) {
     const added = Array.from(files || []);
     if (!added.length) return;
     queue.push(...added);
     if (uploading) return;
     uploading = true;
+    controller = new AbortController();
     const box = $('upload-progress');
     const bar = $('upload-bar');
     const status = $('upload-status');
     let count = 0; // files started in this batch
     let before = 0; // bytes of the files already uploaded
+    // A typed password is needed once: the first upload signs this browser in.
+    let password = signedIn ? '' : pw.value;
     const done = [];
     box.hidden = false;
     msg.textContent = '';
@@ -313,35 +293,35 @@ progress::-moz-progress-bar { background: currentColor; }
       bar.value = Math.floor(before / (totalBytes() || 1) * 100);
       status.textContent = 'uploading ' + f.name + which() + '…';
       cancelBtn.hidden = false;
-      const fd = new FormData();
-      // Password first: the server decides whose upload it is before the bytes.
-      if (pw.value && !signedIn) fd.append('password', pw.value);
-      fd.append('file', f, f.name);
       let res;
       try {
-        res = await send(fd, (loaded, total) => {
-          // The request is a little bigger than the file (form framing): scale it.
-          const sent = f.size * loaded / total;
-          bar.value = Math.floor((before + sent) / (totalBytes() || 1) * 100);
-          status.textContent = f.name + which() + ': ' + Math.floor(loaded / total * 100) + '% · '
-            + fmtBytes(sent) + ' of ' + fmtBytes(f.size);
-        }, () => {
-          // Too late to cancel this one: the server would go on to save it anyway.
-          cancelBtn.hidden = true;
-          status.textContent = f.name + which() + ': sent, saving…';
+        res = await window.zigiUpload(f, {
+          signal: controller.signal,
+          fields: { note: code, password },
+          onProgress: (sent, size) => {
+            cancelBtn.hidden = false;
+            bar.value = Math.floor((before + sent) / (totalBytes() || 1) * 100);
+            status.textContent = f.name + which() + ': ' + (size ? Math.floor(sent / size * 100) : 100) + '% · '
+              + fmtBytes(sent) + ' of ' + fmtBytes(size);
+          },
+          onRetry: (secs) => {
+            status.textContent = f.name + which() + ': ' + (secs ? 'connection lost, trying again in ' + secs + 's…'
+              : 'offline, carrying on when the connection is back…');
+          },
+          onSaving: () => {
+            // Too late to cancel this one: the server is storing it.
+            cancelBtn.hidden = true;
+            status.textContent = f.name + which() + ': all sent, saving…';
+          },
         });
       } catch (e) {
-        const cancelled = e.message === 'abort';
-        if (cancelled) done.push(f.name + ': cancelled');
-        msg.textContent = cancelled ? done.join('\n') : f.name + ': upload failed';
+        if (e.cancelled) done.push(f.name + ': cancelled');
+        msg.textContent = e.cancelled ? done.join('\n') : f.name + ': ' + e.message;
         break;
       }
-      if (!res.ok) {
-        msg.textContent = f.name + ': ' + (res.data.error || ('error ' + res.status));
-        break;
-      }
+      password = '';
       before += f.size;
-      done.push('file: ' + res.data.url);
+      done.push('file: ' + res.url);
       msg.textContent = done.join('\n');
     }
     if (queue.length) {
@@ -350,9 +330,21 @@ progress::-moz-progress-bar { background: currentColor; }
     }
     box.hidden = true;
     bar.value = 0;
+    controller = null;
     uploading = false;
     refresh();
   }
+
+  // Pasted files (a screenshot, files copied in Finder) upload, rather than
+  // landing in the note as text. Caught before the editor sees the paste.
+  document.addEventListener('paste', (e) => {
+    if (gone) return;
+    const files = window.zigiPastedFiles(e);
+    if (!files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    uploadAll(files);
+  }, true);
 
   drop.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); }

@@ -8,6 +8,10 @@ fieldset input[type=password], fieldset input[type=url], fieldset input[type=fil
 .error { color: #c00; }
 .result { padding: 1rem; margin-bottom: 1rem; border: 1px solid currentColor; }
 .result p { margin: 0 0 0.5rem; }
+.upload-item + .upload-item { margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); }
+.upload-item p.hint { margin: -0.25rem 0 0.25rem; word-break: break-all; }
+.drop-row { padding: 0.5rem; margin: -0.5rem; border: 1px dashed transparent; }
+body.dragging .drop-row { border-color: currentColor; background: color-mix(in srgb, currentColor 8%, transparent); }
 .result button.copy { padding: 0.15rem 0.5rem; font-size: 0.8rem; margin-left: 0.25rem; }
 .qr { display: block; width: 180px; height: 180px; }
 .qr svg { width: 100%; height: 100%; }
@@ -45,6 +49,24 @@ progress::-moz-progress-bar { background: currentColor; }
 
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 
+{% if uploads %}
+<div class="result">
+  {% for u in uploads %}
+  <div class="upload-item">
+    <p>uploaded: <a href="{{ u.url }}">{{ u.url }}</a> <button type="button" class="copy" data-copy="{{ u.url }}" hidden>copy link</button></p>
+    <p class="hint">{{ u.name }} · {{ u.size }}</p>
+    <form class="inline expire" method="post" action="/my/expire">
+      <span class="hint">expires {% if u.expires %}<time datetime="{{ u.expires.iso }}" title="{{ u.expires.text }}">{{ u.expires.text }}</time>{% else %}never{% endif %} · change to</span>
+      <input type="hidden" name="code" value="{{ u.code }}"><input type="hidden" name="page" value="1">
+      <select name="expires" aria-label="when {{ u.code }} expires">{{ expiry_options() }}</select><button type="submit">set</button>
+    </form>
+  </div>
+  {% endfor %}
+  {% if uploads | length > 1 %}<p><button type="button" class="copy" data-copy="{{ all_links }}" hidden>copy all {{ uploads | length }} links</button></p>{% endif %}
+  {% if qr_svg %}<div class="qr">{{ qr_svg | safe }}</div>{% endif %}
+</div>
+{% endif %}
+
 {% if result_url %}
 <div class="result">
   <p>{{ result_kind }}: <a href="{{ result_url }}">{{ result_url }}</a> <button type="button" class="copy" data-copy="{{ result_url }}" hidden>copy link</button></p>
@@ -78,9 +100,9 @@ progress::-moz-progress-bar { background: currentColor; }
     <select name="expires" id="expires" aria-label="uploads, short links and new notes expire" title="when an upload's link, a short link, or a new note and the files put in it, stop working">{{ expiry_options() }}</select>
   </fieldset>
 
-  <div class="row-label">upload a file, get a short link</div>
-  <fieldset>
-    <input type="file" name="file" id="file">
+  <div class="row-label">upload files, get short links <span class="js-only" hidden>· or drop or paste them anywhere here</span></div>
+  <fieldset class="drop-row">
+    <input type="file" name="file" id="file" multiple>
     <button type="submit" formaction="/file" formenctype="multipart/form-data" id="upload-btn">upload</button>
   </fieldset>
   <div class="upload-progress" id="upload-progress" hidden>
@@ -172,9 +194,9 @@ progress::-moz-progress-bar { background: currentColor; }
 {% endif %}
 {% endif %}
 
+<script>{% include "upload.js" %}</script>
 <script>
-// One scope: an upload swaps in the server's page with document.write, which
-// runs this script again in the same window, where top-level consts would clash.
+// One scope, so none of this lands on window.
 (function () {
 // Copy buttons put their link on the clipboard. Hidden without script.
 document.querySelectorAll('button[data-copy]').forEach(function (b) {
@@ -214,12 +236,9 @@ const pw = document.getElementById('password');
 if (pw) pw.addEventListener('keydown', function (e) {
   if (e.key === 'Enter') { e.preventDefault(); document.getElementById('signin-btn').click(); }
 });
-document.getElementById('file').addEventListener('change', function () {
-  if (this.files.length) document.getElementById('upload-btn').click();
-});
-// Uploads go by XHR so a progress bar can show how far along they are; the
-// server answers with the same page a plain form post gets, which then
-// replaces this one. Without script, the form posts as usual.
+// Uploads: picked, dropped anywhere on the page, or pasted. Each goes up
+// in pieces (upload.js) under a progress bar; then the page shows their
+// links. Without script, the form posts the chosen files as usual.
 function fmtBytes(n) {
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
@@ -227,68 +246,107 @@ function fmtBytes(n) {
   return (i ? n.toFixed(1) : n) + ' ' + u[i];
 }
 (function () {
+  if (!window.zigiUpload || !window.FormData) return;
+  document.querySelectorAll('.js-only').forEach(function (el) { el.hidden = false; });
   const form = document.getElementById('upload-btn').form;
   const fileInput = document.getElementById('file');
   const box = document.getElementById('upload-progress');
   const bar = document.getElementById('upload-bar');
   const status = document.getElementById('upload-status');
   const cancel = document.getElementById('upload-cancel');
-  let busy = false;
-  let current = null;
-  cancel.addEventListener('click', function () { if (current) current.abort(); });
-  form.addEventListener('submit', function (e) {
-    if (!e.submitter || e.submitter.id !== 'upload-btn' || !window.FormData) return;
-    e.preventDefault();
-    if (busy) return;
-    const f = fileInput.files[0];
-    const fd = new FormData(form);
+  const expires = document.getElementById('expires');
+  let controller = null;
+  cancel.addEventListener('click', function () { if (controller) controller.abort(); });
+
+  async function uploadFiles(files) {
+    const list = Array.from(files || []);
+    if (!list.length || controller) return;
+    // Not signed in: the password box has to say whose uploads these are.
+    if (pw && !pw.value) { pw.reportValidity(); pw.focus(); return; }
+    controller = new AbortController();
     const buttons = form.querySelectorAll('button:not(#upload-cancel)');
-    const xhr = new XMLHttpRequest();
-    current = xhr;
-    function finish(text) {
-      busy = false;
-      current = null;
-      cancel.hidden = true;
-      buttons.forEach(function (b) { b.disabled = false; });
-      bar.value = 0;
-      status.textContent = text;
-    }
-    busy = true;
     buttons.forEach(function (b) { b.disabled = true; });
     box.hidden = false;
     cancel.hidden = false;
-    bar.value = 0;
-    status.textContent = f ? 'uploading ' + f.name + '…' : 'uploading…';
-    xhr.upload.addEventListener('progress', function (ev) {
-      if (!ev.lengthComputable) return;
-      const pct = Math.floor(ev.loaded / ev.total * 100);
-      bar.value = pct;
-      status.textContent = (f ? f.name + ': ' : '') + pct + '% · ' + fmtBytes(ev.loaded) + ' of ' + fmtBytes(ev.total);
-    });
-    xhr.upload.addEventListener('load', function () {
-      // Every byte is sent; the server still stores the file before answering.
-      // Too late to cancel: the server would go on to save it anyway.
-      cancel.hidden = true;
-      bar.value = 100;
-      status.textContent = (f ? f.name + ': ' : '') + 'sent, saving…';
-    });
-    xhr.addEventListener('load', function () {
-      const type = xhr.getResponseHeader('Content-Type') || '';
-      if (type.indexOf('text/html') === 0) {
-        if (xhr.responseURL && new URL(xhr.responseURL).pathname !== '/file') {
-          history.replaceState(null, '', xhr.responseURL);
-        }
-        document.open();
-        document.write(xhr.responseText);
-        document.close();
-      } else {
-        finish('upload failed: ' + (xhr.responseText || ('error ' + xhr.status)));
+    const total = list.reduce(function (n, f) { return n + f.size; }, 0);
+    let before = 0;
+    const codes = [];
+    let error = '';
+    for (const [i, f] of list.entries()) {
+      const which = list.length > 1 ? ' (' + (i + 1) + ' of ' + list.length + ')' : '';
+      status.textContent = 'uploading ' + f.name + which + '…';
+      try {
+        const res = await window.zigiUpload(f, {
+          signal: controller.signal,
+          // The password is needed once: the first upload signs this browser in.
+          fields: { expires: expires.value, password: codes.length || !pw ? '' : pw.value },
+          onProgress: function (sent, size) {
+            cancel.hidden = false;
+            bar.value = total ? Math.floor((before + sent) / total * 100) : 100;
+            status.textContent = f.name + which + ': ' + (size ? Math.floor(sent / size * 100) : 100)
+              + '% · ' + fmtBytes(sent) + ' of ' + fmtBytes(size);
+          },
+          onRetry: function (secs) {
+            status.textContent = f.name + which + ': ' + (secs ? 'connection lost, trying again in ' + secs + 's…'
+              : 'offline, carrying on when the connection is back…');
+          },
+          onSaving: function () {
+            // Too late to cancel: the server is storing it.
+            cancel.hidden = true;
+            status.textContent = f.name + which + ': all sent, saving…';
+          },
+        });
+        codes.push(res.code);
+        before += f.size;
+      } catch (e) {
+        error = e.cancelled ? 'cancelled at ' + f.name : f.name + ': ' + e.message;
+        break;
       }
-    });
-    xhr.addEventListener('error', function () { finish('upload failed: network error'); });
-    xhr.addEventListener('abort', function () { finish('upload cancelled'); });
-    xhr.open('POST', '/file');
-    xhr.send(fd);
+    }
+    if (codes.length) {
+      let to = '/uploaded?codes=' + encodeURIComponent(codes.join(','));
+      if (error) to += '&error=' + encodeURIComponent(error);
+      location.href = to;
+      return;
+    }
+    controller = null;
+    buttons.forEach(function (b) { b.disabled = false; });
+    cancel.hidden = true;
+    bar.value = 0;
+    status.textContent = error;
+  }
+
+  fileInput.addEventListener('change', function () {
+    uploadFiles(this.files);
+  });
+  form.addEventListener('submit', function (e) {
+    if (!e.submitter || e.submitter.id !== 'upload-btn') return;
+    e.preventDefault();
+    if (fileInput.files.length) uploadFiles(fileInput.files);
+    else fileInput.click();
+  });
+
+  // Files dropped anywhere land here, rather than the browser opening them.
+  const hasFiles = function (e) { return e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'); };
+  let depth = 0;
+  window.addEventListener('dragenter', function (e) { if (hasFiles(e)) { depth++; document.body.classList.add('dragging'); } });
+  window.addEventListener('dragleave', function (e) { if (hasFiles(e) && --depth <= 0) { depth = 0; document.body.classList.remove('dragging'); } });
+  window.addEventListener('dragover', function (e) { if (hasFiles(e)) e.preventDefault(); });
+  window.addEventListener('drop', function (e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth = 0;
+    document.body.classList.remove('dragging');
+    uploadFiles(e.dataTransfer.files);
+  });
+
+  // Pasted files (a screenshot, files copied in Finder) upload too; pasted
+  // text goes where it always did.
+  document.addEventListener('paste', function (e) {
+    const files = window.zigiPastedFiles(e);
+    if (!files.length) return;
+    e.preventDefault();
+    uploadFiles(files);
   });
 })();
 // Deletes ask first; the question names what goes. Listened for on the

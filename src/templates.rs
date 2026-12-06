@@ -11,6 +11,9 @@ static ENV: Lazy<Environment<'static>> = Lazy::new(|| {
         .unwrap();
     env.add_template("docs.html", include_str!("../templates/docs.html"))
         .unwrap();
+    // Script both upload pages include.
+    env.add_template("upload.js", include_str!("../templates/upload.js"))
+        .unwrap();
     env.add_template(
         "admin_login.html",
         include_str!("../templates/admin_login.html"),
