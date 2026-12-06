@@ -52,6 +52,15 @@ a.code { text-decoration: none; font-weight: 600; }
   border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent);
   background: color-mix(in srgb, currentColor 8%, transparent); }
 #files-msg:empty { display: none; }
+#upload-progress { display: flex; flex-direction: column; gap: 0.25rem; }
+#upload-progress[hidden] { display: none; }
+#upload-progress .bar-row { display: flex; gap: 0.5rem; align-items: center; }
+#upload-progress .bar-row button { padding: 0.1rem 0.4rem; font-size: 0.8rem; }
+#upload-progress .hint { font-variant-numeric: tabular-nums; word-break: break-all; }
+progress { width: 100%; height: 0.6rem; appearance: none; -webkit-appearance: none; border: 1px solid color-mix(in srgb, currentColor 40%, transparent); border-radius: 0; background: transparent; color: inherit; }
+progress::-webkit-progress-bar { background: transparent; }
+progress::-webkit-progress-value { background: currentColor; }
+progress::-moz-progress-bar { background: currentColor; }
 @media (max-width: 720px) {
   #main { flex-direction: column; }
   #editor { flex: none; height: 60vh; }
@@ -85,6 +94,13 @@ a.code { text-decoration: none; font-weight: 600; }
     </label>
     <input type="password" id="files-pw" placeholder="password" autocomplete="current-password" aria-label="password">
     <p id="pw-hint" class="hint"></p>
+    <div id="upload-progress" hidden>
+      <div class="bar-row">
+        <progress id="upload-bar" max="100" value="0" aria-label="upload progress"></progress>
+        <button type="button" id="upload-cancel">cancel</button>
+      </div>
+      <span class="hint" id="upload-status"></span>
+    </div>
     <p id="files-msg" role="status"></p>
     <div class="owner">
       <div class="hint" id="owner-hint">owner settings (needs the owner's password above)</div>
@@ -118,7 +134,6 @@ a.code { text-decoration: none; font-weight: 600; }
   const expiresBox = $('note-expires');
   let openUploads = false;
   let expiresAt = null;
-  let maxFile = 25 * 1024 * 1024;
   // Set once the server says this browser is signed in: no password needed.
   let signedIn = null;
   let canManage = false;
@@ -168,7 +183,7 @@ a.code { text-decoration: none; font-weight: 600; }
       : 'your zigi.zip password is needed to upload here.';
     $('open-hint').textContent = openUploads
       ? 'on: uploads without a password are filed under the owner, marked "via ' + code + '", download only, '
-        + fmtSize(maxFile) + ' per file, 500 MB per note. turn off to cut access.'
+        + 'up to 500 MB per note in all. turn off to cut access.'
       : 'off: only people with a zigi.zip password can upload. anyone with the link can still edit the note.';
   }
 
@@ -183,7 +198,6 @@ a.code { text-decoration: none; font-weight: 600; }
       expiresAt = data.expires_at || null;
       signedIn = data.signed_in || null;
       canManage = !!data.can_manage;
-      if (data.max_file) maxFile = data.max_file;
       tbody.replaceChildren(...data.files.map((f) => {
         const tr = document.createElement('tr');
         const a = document.createElement('a');
@@ -238,31 +252,105 @@ a.code { text-decoration: none; font-weight: 600; }
     }
   }
 
+  function fmtBytes(n) {
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i ? n.toFixed(1) : n) + ' ' + u[i];
+  }
+
+  // XHR rather than fetch: fetch can't report how much of a request body has
+  // gone out. Resolves with the status and parsed JSON; rejects on a network error.
+  // The request in flight, so cancel can abort it.
+  let current = null;
+  function send(fd, onProgress, onSent) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      current = xhr;
+      xhr.upload.addEventListener('progress', (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total); });
+      xhr.upload.addEventListener('load', onSent);
+      // Only if still ours: the next file's request may have started already,
+      // since load resolves (and the queue moves on) before loadend fires.
+      xhr.addEventListener('loadend', () => { if (current === xhr) current = null; });
+      xhr.addEventListener('load', () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText); } catch (e) {}
+        resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
+      });
+      xhr.addEventListener('error', () => reject(new Error('network')));
+      xhr.addEventListener('abort', () => reject(new Error('abort')));
+      xhr.open('POST', '/' + code + '/files');
+      xhr.send(fd);
+    });
+  }
+
+  // Files dropped while others are uploading join the queue; the bar covers
+  // the whole batch.
+  const queue = [];
+  let uploading = false;
+  const cancelBtn = $('upload-cancel');
+  // Cancel stops the file being sent and drops the ones waiting behind it.
+  cancelBtn.addEventListener('click', () => { if (current) current.abort(); });
   async function uploadAll(files) {
-    const list = Array.from(files || []);
-    if (!list.length) return;
+    const added = Array.from(files || []);
+    if (!added.length) return;
+    queue.push(...added);
+    if (uploading) return;
+    uploading = true;
+    const box = $('upload-progress');
+    const bar = $('upload-bar');
+    const status = $('upload-status');
+    let count = 0; // files started in this batch
+    let before = 0; // bytes of the files already uploaded
     const done = [];
-    for (const f of list) {
-      msg.textContent = 'uploading ' + f.name + '…';
+    box.hidden = false;
+    msg.textContent = '';
+    while (queue.length) {
+      const f = queue.shift();
+      count++;
+      const totalBytes = () => before + queue.reduce((n, q) => n + q.size, 0) + f.size;
+      const which = () => (count + queue.length > 1 ? ' (' + count + ' of ' + (count + queue.length) + ')' : '');
+      bar.value = Math.floor(before / (totalBytes() || 1) * 100);
+      status.textContent = 'uploading ' + f.name + which() + '…';
+      cancelBtn.hidden = false;
       const fd = new FormData();
       // Password first: the server decides whose upload it is before the bytes.
       if (pw.value && !signedIn) fd.append('password', pw.value);
       fd.append('file', f, f.name);
-      let res, data;
+      let res;
       try {
-        res = await fetch('/' + code + '/files', { method: 'POST', body: fd });
-        data = await res.json().catch(() => ({}));
+        res = await send(fd, (loaded, total) => {
+          // The request is a little bigger than the file (form framing): scale it.
+          const sent = f.size * loaded / total;
+          bar.value = Math.floor((before + sent) / (totalBytes() || 1) * 100);
+          status.textContent = f.name + which() + ': ' + Math.floor(loaded / total * 100) + '% · '
+            + fmtBytes(sent) + ' of ' + fmtBytes(f.size);
+        }, () => {
+          // Too late to cancel this one: the server would go on to save it anyway.
+          cancelBtn.hidden = true;
+          status.textContent = f.name + which() + ': sent, saving…';
+        });
       } catch (e) {
-        msg.textContent = f.name + ': upload failed';
+        const cancelled = e.message === 'abort';
+        if (cancelled) done.push(f.name + ': cancelled');
+        msg.textContent = cancelled ? done.join('\n') : f.name + ': upload failed';
         break;
       }
       if (!res.ok) {
-        msg.textContent = f.name + ': ' + (data.error || ('error ' + res.status));
+        msg.textContent = f.name + ': ' + (res.data.error || ('error ' + res.status));
         break;
       }
-      done.push('file: ' + data.url);
+      before += f.size;
+      done.push('file: ' + res.data.url);
       msg.textContent = done.join('\n');
     }
+    if (queue.length) {
+      msg.textContent += '\nnot uploaded: ' + queue.map((q) => q.name).join(', ');
+      queue.length = 0;
+    }
+    box.hidden = true;
+    bar.value = 0;
+    uploading = false;
     refresh();
   }
 

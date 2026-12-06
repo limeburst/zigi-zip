@@ -29,6 +29,15 @@ h2 .count { font-weight: 400; opacity: 0.6; font-size: 0.9rem; margin-left: 0.25
 form.search { flex-direction: row; padding: 0; border: 0; gap: 0.5rem; margin-bottom: 0.75rem; flex-wrap: wrap; align-items: center; }
 form.search input[type=search] { flex: 1 1 16rem; min-width: 0; padding: 0.5rem; font: inherit; border-radius: 0; border: 1px solid color-mix(in srgb, currentColor 40%, transparent); }
 .tag { font-size: 0.75rem; opacity: 0.7; border: 1px solid currentColor; padding: 0 0.3rem; white-space: nowrap; }
+.upload-progress { display: flex; flex-direction: column; gap: 0.25rem; }
+.upload-progress[hidden] { display: none; }
+progress { width: 100%; height: 0.6rem; appearance: none; -webkit-appearance: none; border: 1px solid color-mix(in srgb, currentColor 40%, transparent); border-radius: 0; background: transparent; color: inherit; }
+progress::-webkit-progress-bar { background: transparent; }
+progress::-webkit-progress-value { background: currentColor; }
+progress::-moz-progress-bar { background: currentColor; }
+.upload-progress .bar-row { display: flex; gap: 0.5rem; align-items: center; }
+.upload-progress .bar-row button { padding: 0.15rem 0.5rem; font-size: 0.8rem; }
+.upload-progress .hint { font-variant-numeric: tabular-nums; word-break: break-all; }
 {% endblock %}
 {% block body %}
 {% macro expiry_options(selected="1d") %}{% for v, t in [("1h", "in 1 hour"), ("1d", "in 1 day"), ("7d", "in 7 days"), ("30d", "in 30 days"), ("never", "never")] %}<option value="{{ v }}"{% if v == selected %} selected{% endif %}>{{ "expires " ~ t if v != "never" else "never expires" }}</option>{% endfor %}{% endmacro %}
@@ -74,6 +83,13 @@ form.search input[type=search] { flex: 1 1 16rem; min-width: 0; padding: 0.5rem;
     <input type="file" name="file" id="file">
     <button type="submit" formaction="/file" formenctype="multipart/form-data" id="upload-btn">upload</button>
   </fieldset>
+  <div class="upload-progress" id="upload-progress" hidden>
+    <div class="bar-row">
+      <progress id="upload-bar" max="100" value="0" aria-label="upload progress"></progress>
+      <button type="button" id="upload-cancel" hidden>cancel</button>
+    </div>
+    <span class="hint" id="upload-status" role="status"></span>
+  </div>
 
   <div class="row-label">shorten a URL</div>
   <fieldset>
@@ -157,6 +173,9 @@ form.search input[type=search] { flex: 1 1 16rem; min-width: 0; padding: 0.5rem;
 {% endif %}
 
 <script>
+// One scope: an upload swaps in the server's page with document.write, which
+// runs this script again in the same window, where top-level consts would clash.
+(function () {
 // Copy buttons put their link on the clipboard. Hidden without script.
 document.querySelectorAll('button[data-copy]').forEach(function (b) {
   b.hidden = false;
@@ -198,6 +217,80 @@ if (pw) pw.addEventListener('keydown', function (e) {
 document.getElementById('file').addEventListener('change', function () {
   if (this.files.length) document.getElementById('upload-btn').click();
 });
+// Uploads go by XHR so a progress bar can show how far along they are; the
+// server answers with the same page a plain form post gets, which then
+// replaces this one. Without script, the form posts as usual.
+function fmtBytes(n) {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : n) + ' ' + u[i];
+}
+(function () {
+  const form = document.getElementById('upload-btn').form;
+  const fileInput = document.getElementById('file');
+  const box = document.getElementById('upload-progress');
+  const bar = document.getElementById('upload-bar');
+  const status = document.getElementById('upload-status');
+  const cancel = document.getElementById('upload-cancel');
+  let busy = false;
+  let current = null;
+  cancel.addEventListener('click', function () { if (current) current.abort(); });
+  form.addEventListener('submit', function (e) {
+    if (!e.submitter || e.submitter.id !== 'upload-btn' || !window.FormData) return;
+    e.preventDefault();
+    if (busy) return;
+    const f = fileInput.files[0];
+    const fd = new FormData(form);
+    const buttons = form.querySelectorAll('button:not(#upload-cancel)');
+    const xhr = new XMLHttpRequest();
+    current = xhr;
+    function finish(text) {
+      busy = false;
+      current = null;
+      cancel.hidden = true;
+      buttons.forEach(function (b) { b.disabled = false; });
+      bar.value = 0;
+      status.textContent = text;
+    }
+    busy = true;
+    buttons.forEach(function (b) { b.disabled = true; });
+    box.hidden = false;
+    cancel.hidden = false;
+    bar.value = 0;
+    status.textContent = f ? 'uploading ' + f.name + '…' : 'uploading…';
+    xhr.upload.addEventListener('progress', function (ev) {
+      if (!ev.lengthComputable) return;
+      const pct = Math.floor(ev.loaded / ev.total * 100);
+      bar.value = pct;
+      status.textContent = (f ? f.name + ': ' : '') + pct + '% · ' + fmtBytes(ev.loaded) + ' of ' + fmtBytes(ev.total);
+    });
+    xhr.upload.addEventListener('load', function () {
+      // Every byte is sent; the server still stores the file before answering.
+      // Too late to cancel: the server would go on to save it anyway.
+      cancel.hidden = true;
+      bar.value = 100;
+      status.textContent = (f ? f.name + ': ' : '') + 'sent, saving…';
+    });
+    xhr.addEventListener('load', function () {
+      const type = xhr.getResponseHeader('Content-Type') || '';
+      if (type.indexOf('text/html') === 0) {
+        if (xhr.responseURL && new URL(xhr.responseURL).pathname !== '/file') {
+          history.replaceState(null, '', xhr.responseURL);
+        }
+        document.open();
+        document.write(xhr.responseText);
+        document.close();
+      } else {
+        finish('upload failed: ' + (xhr.responseText || ('error ' + xhr.status)));
+      }
+    });
+    xhr.addEventListener('error', function () { finish('upload failed: network error'); });
+    xhr.addEventListener('abort', function () { finish('upload cancelled'); });
+    xhr.open('POST', '/file');
+    xhr.send(fd);
+  });
+})();
 // Deletes ask first; the question names what goes. Listened for on the
 // document, so rows added by scrolling ask too.
 document.addEventListener('submit', function (e) {
@@ -253,6 +346,7 @@ localTimes(document);
     }
   }, { rootMargin: '400px' });
   io.observe(pager);
+})();
 })();
 </script>
 {% endblock %}
