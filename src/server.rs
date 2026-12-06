@@ -1132,22 +1132,22 @@ async fn my_post(
 
 #[derive(Deserialize)]
 struct MyQuery {
-    tab: Option<String>,
     // Kept as text so a mangled page number falls back to page 1.
     page: Option<String>,
     /// Set after a delete, to say what went.
     deleted: Option<String>,
     /// Set after an expiry is changed, to say whose.
     expiry: Option<String>,
-    /// Filters the files tab by filename or code.
+    /// Filters the list by code, filename or destination.
     q: Option<String>,
 }
 
 /// Rows per page on /my.
 const MY_PAGE: i64 = 25;
 
-/// What's filed under the signed-in password: one section (tab) at a time,
-/// a page at a time, so the page stays short however much there is.
+/// What's filed under the signed-in password: files, notes and short links
+/// in one list, newest first, a page at a time, so the page stays short
+/// however much there is.
 async fn my_view(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1158,18 +1158,13 @@ async fn my_view(
         Ok(None) => return front_error(StatusCode::UNAUTHORIZED, "sign in to see your stuff"),
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("auth: {e}")),
     };
-    let tab = match q.tab.as_deref() {
-        Some("notes") => "notes",
-        Some("links") => "links",
-        _ => "files",
-    };
     let page = q
         .page
         .and_then(|p| p.parse::<i64>().ok())
         .unwrap_or(1)
         .max(1);
     let search = q_trimmed(q.q.as_deref());
-    match my_stuff(&st.pool, me.id, tab, page, &search).await {
+    match my_stuff(&st.pool, me.id, page, &search).await {
         Ok(mine) => front(
             StatusCode::OK,
             context! { signed_in => me.label, mine => mine, deleted => q.deleted, expiry => q.expiry },
@@ -1182,15 +1177,13 @@ async fn my_view(
 struct MyDeleteForm {
     code: String,
     #[serde(default)]
-    tab: String,
-    #[serde(default)]
     page: String,
     #[serde(default)]
     q: String,
 }
 
 /// Delete one of the signed-in user's own files, notes or short links, then
-/// go back to the same tab and page of /my.
+/// go back to the same page (and search) of /my.
 async fn my_delete(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1228,16 +1221,12 @@ async fn my_delete(
     if let Some(note) = note_link_id {
         notify_files_changed(&st, note).await;
     }
-    let tab = match form.tab.as_str() {
-        "notes" | "links" => form.tab.as_str(),
-        _ => "files",
-    };
     let page = form.page.parse::<i64>().unwrap_or(1).max(1);
     // The code is from our own alphabet, but encode it anyway: it goes in a URL.
     let deleted =
         percent_encoding::utf8_percent_encode(&form.code, percent_encoding::NON_ALPHANUMERIC);
     let q = q_param(&form.q);
-    Redirect::to(&format!("/my?tab={tab}&page={page}{q}&deleted={deleted}")).into_response()
+    Redirect::to(&format!("/my?page={page}{q}&deleted={deleted}")).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1247,10 +1236,12 @@ struct MyExpireForm {
     expires: String,
     #[serde(default)]
     page: String,
+    #[serde(default)]
+    q: String,
 }
 
 /// Change when one of the signed-in user's files, notes or short links stops working,
-/// then go back to the same page of /my. A note's files go with it; a file
+/// then go back to the same page (and search) of /my. A note's files go with it; a file
 /// in a note can't be set apart from it.
 async fn my_expire(
     State(st): State<AppState>,
@@ -1289,11 +1280,6 @@ async fn my_expire(
     let Some((link_id, kind, note)) = found else {
         return front_error(StatusCode::NOT_FOUND, "nothing of yours with that code");
     };
-    let tab = match kind.as_str() {
-        links::KIND_CODE => "notes",
-        links::KIND_URL => "links",
-        _ => "files",
-    };
     let set = match note {
         Some(note) => {
             let msg = format!(
@@ -1302,7 +1288,9 @@ async fn my_expire(
             );
             return front_error(StatusCode::CONFLICT, &msg);
         }
-        None if tab == "notes" => links::set_note_expiry(&st.pool, link_id, expires_at).await,
+        None if kind == links::KIND_CODE => {
+            links::set_note_expiry(&st.pool, link_id, expires_at).await
+        }
         None => links::set_expiry(&st.pool, link_id, expires_at).await,
     };
     if let Err(e) = set {
@@ -1311,7 +1299,8 @@ async fn my_expire(
     let page = form.page.parse::<i64>().unwrap_or(1).max(1);
     let code =
         percent_encoding::utf8_percent_encode(&form.code, percent_encoding::NON_ALPHANUMERIC);
-    Redirect::to(&format!("/my?tab={tab}&page={page}&expiry={code}")).into_response()
+    let q = q_param(&form.q);
+    Redirect::to(&format!("/my?page={page}{q}&expiry={code}")).into_response()
 }
 
 type At = chrono::DateTime<chrono::Utc>;
@@ -1343,133 +1332,110 @@ fn file_match(n: u8) -> String {
     )
 }
 
+/// Everything live under one password, as one table: each file, note and
+/// short link with its kind, code, when it was made (`at`, what the list
+/// is ordered by) and what each kind's row shows. `$1` is the password.
+const MINE_CTE: &str = "WITH mine AS (
+   SELECT 'file' AS kind, l.id, l.short_code AS code, f.uploaded_at AS at,
+          f.original_name AS name, f.size_bytes AS size, nl.short_code AS note,
+          f.via_link, l.expires_at, 0::BIGINT AS files, NULL::TIMESTAMPTZ AS updated
+   FROM files f
+   JOIN links l ON l.id = f.link_id
+   LEFT JOIN links nl ON nl.id = f.note_link_id
+   WHERE f.uploaded_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())
+ UNION ALL
+   SELECT 'note', l.id, l.short_code, l.created_at, NULL, NULL, NULL, false, l.expires_at,
+          (SELECT COUNT(*) FROM files f WHERE f.note_link_id = p.link_id), p.updated_at
+   FROM pastes p JOIN links l ON l.id = p.link_id
+   WHERE p.created_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())
+ UNION ALL
+   SELECT 'link', l.id, l.short_code, sl.created_at, sl.destination_url, NULL, NULL, false,
+          l.expires_at, 0, NULL
+   FROM short_links sl JOIN links l ON l.id = sl.link_id
+   WHERE sl.created_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())
+)";
+
+/// SQL matching a row of `mine` by code, or a file's name or a short link's
+/// destination, case-insensitively, against `$2`; an empty search matches
+/// everything. `strpos` rather than LIKE, so `%` and `_` are just characters.
+const MINE_MATCH: &str = "(strpos(lower(code), lower($2)) > 0
+   OR strpos(lower(COALESCE(name, '')), lower($2)) > 0)";
+
 async fn my_stuff(
     pool: &PgPool,
     pw_id: i64,
-    tab: &str,
     page: i64,
     q: &str,
 ) -> anyhow::Result<minijinja::Value> {
-    let (n_files, files_bytes, n_notes, n_links): (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT
-           (SELECT COUNT(*) FROM files f JOIN links l ON l.id = f.link_id
-             WHERE f.uploaded_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())),
-           (SELECT COALESCE(SUM(f.size_bytes), 0)::BIGINT FROM files f JOIN links l ON l.id = f.link_id
-             WHERE f.uploaded_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())),
-           (SELECT COUNT(*) FROM pastes p JOIN links l ON l.id = p.link_id
-             WHERE p.created_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())),
-           (SELECT COUNT(*) FROM short_links sl JOIN links l ON l.id = sl.link_id
-             WHERE sl.created_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now()))",
-    )
+    let (n_files, files_bytes, n_notes, n_links): (i64, i64, i64, i64) = sqlx::query_as(&format!(
+        "{MINE_CTE}
+         SELECT COUNT(*) FILTER (WHERE kind = 'file'),
+                COALESCE(SUM(size) FILTER (WHERE kind = 'file'), 0)::BIGINT,
+                COUNT(*) FILTER (WHERE kind = 'note'),
+                COUNT(*) FILTER (WHERE kind = 'link')
+         FROM mine"
+    ))
     .bind(pw_id)
     .fetch_one(pool)
     .await?;
-    // Files matching the search; all of them when there is none.
-    let n_found: i64 = if q.is_empty() {
-        n_files
+    let all = n_files + n_notes + n_links;
+    // Rows matching the search; all of them when there is none.
+    let total: i64 = if q.is_empty() {
+        all
     } else {
         sqlx::query_scalar(&format!(
-            "SELECT COUNT(*) FROM files f JOIN links l ON l.id = f.link_id
-             WHERE f.uploaded_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())
-               AND {}",
-            file_match(2)
+            "{MINE_CTE} SELECT COUNT(*) FROM mine WHERE {MINE_MATCH}"
         ))
         .bind(pw_id)
         .bind(q)
         .fetch_one(pool)
         .await?
     };
-    let total = match tab {
-        "notes" => n_notes,
-        "links" => n_links,
-        _ => n_found,
-    };
     let pages = ((total + MY_PAGE - 1) / MY_PAGE).max(1);
     let page = page.min(pages);
     let offset = (page - 1) * MY_PAGE;
 
-    let rows: Vec<minijinja::Value> = match tab {
-        "notes" => {
-            let rows: Vec<(String, At, At, i64, Option<At>)> = sqlx::query_as(
-                "SELECT l.short_code, l.created_at, p.updated_at,
-                        (SELECT COUNT(*) FROM files f WHERE f.note_link_id = p.link_id),
-                        l.expires_at
-                 FROM pastes p JOIN links l ON l.id = p.link_id
-                 WHERE p.created_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())
-                 ORDER BY p.updated_at DESC
-                 LIMIT $2 OFFSET $3",
-            )
-            .bind(pw_id)
-            .bind(MY_PAGE)
-            .bind(offset)
-            .fetch_all(pool)
-            .await?;
-            rows.into_iter()
-                .map(|(code, created, updated, files, expires)| {
-                    context! {
-                        code => code, created => when(created), updated => when(updated),
-                        files => files, expires => expires.map(when),
-                    }
-                })
-                .collect()
-        }
-        "links" => {
-            let rows: Vec<(String, String, At, Option<At>)> = sqlx::query_as(
-                "SELECT l.short_code, sl.destination_url, sl.created_at, l.expires_at
-                 FROM short_links sl JOIN links l ON l.id = sl.link_id
-                 WHERE sl.created_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())
-                 ORDER BY sl.created_at DESC
-                 LIMIT $2 OFFSET $3",
-            )
-            .bind(pw_id)
-            .bind(MY_PAGE)
-            .bind(offset)
-            .fetch_all(pool)
-            .await?;
-            rows.into_iter()
-                .map(|(code, dest, at, expires)| {
-                    context! {
-                        code => code, destination => dest, at => when(at),
-                        expires => expires.map(when),
-                    }
-                })
-                .collect()
-        }
-        _ => {
-            type Row = (String, String, i64, At, Option<String>, bool, Option<At>);
-            let rows: Vec<Row> = sqlx::query_as(&format!(
-                "SELECT l.short_code, f.original_name, f.size_bytes, f.uploaded_at,
-                        nl.short_code, f.via_link, l.expires_at
-                 FROM files f
-                 JOIN links l ON l.id = f.link_id
-                 LEFT JOIN links nl ON nl.id = f.note_link_id
-                 WHERE f.uploaded_by = $1 AND (l.expires_at IS NULL OR l.expires_at > now())
-                   AND {}
-                 ORDER BY f.uploaded_at DESC, f.link_id DESC
-                 LIMIT $2 OFFSET $3",
-                file_match(4)
-            ))
-            .bind(pw_id)
-            .bind(MY_PAGE)
-            .bind(offset)
-            .bind(q)
-            .fetch_all(pool)
-            .await?;
-            rows.into_iter()
-                .map(|(code, name, size, at, note, via_link, expires)| {
-                    context! {
-                        code => code, name => name, size => human_size(size), at => when(at),
-                        note => note, via_link => via_link, expires => expires.map(when),
-                    }
-                })
-                .collect()
-        }
-    };
+    type Row = (
+        String,
+        String,
+        At,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        bool,
+        Option<At>,
+        i64,
+        Option<At>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "{MINE_CTE}
+         SELECT kind, code, at, name, size, note, via_link, expires_at, files, updated
+         FROM mine WHERE {MINE_MATCH}
+         ORDER BY at DESC, id DESC
+         LIMIT $3 OFFSET $4"
+    ))
+    .bind(pw_id)
+    .bind(q)
+    .bind(MY_PAGE)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    let rows: Vec<minijinja::Value> = rows
+        .into_iter()
+        .map(
+            |(kind, code, at, name, size, note, via_link, expires, files, updated)| {
+                context! {
+                    kind => kind, code => code, at => when(at), name => name,
+                    size => size.map(human_size), note => note, via_link => via_link,
+                    expires => expires.map(when), files => files, updated => updated.map(when),
+                }
+            },
+        )
+        .collect();
 
     Ok(context! {
-        tab => tab,
         rows => rows,
-        counts => context! { files => n_files, notes => n_notes, links => n_links },
+        counts => context! { all => all, files => n_files, notes => n_notes, links => n_links },
         files_total => human_size(files_bytes),
         q => q,
         q_param => q_param(q),
@@ -2584,16 +2550,59 @@ mod tests {
     }
 
     #[test]
-    fn my_files_search_renders() {
+    fn my_search_renders() {
         let mine = context! {
-            tab => "files", rows => Vec::<minijinja::Value>::new(),
-            counts => context! { files => 5, notes => 0, links => 0 },
+            rows => Vec::<minijinja::Value>::new(),
+            counts => context! { all => 5, files => 5, notes => 0, links => 0 },
             files_total => "1 KB", q => "zz", q_param => "&q=zz",
             page => 1, pages => 1, first => 0, last => 0, total => 0,
         };
         let page = templates::render("index.html", context! { signed_in => "bob", mine => mine });
         assert!(page.contains(r#"name="q" value="zz""#));
-        assert!(page.contains("no files match"));
+        assert!(page.contains("nothing matches"));
+    }
+
+    #[test]
+    fn my_mixed_list_renders() {
+        let t = when(chrono::Utc::now());
+        let rows = vec![
+            context! {
+                kind => "link", code => "Url", at => t.clone(), name => "https://example.com/",
+                size => (), note => (), via_link => false, expires => (), files => 0, updated => (),
+            },
+            context! {
+                kind => "note", code => "Note", at => t.clone(), name => (),
+                size => (), note => (), via_link => false, expires => t.clone(), files => 2,
+                updated => t.clone(),
+            },
+            context! {
+                kind => "file", code => "File", at => t.clone(), name => "a.txt",
+                size => "3 KB", note => "Note", via_link => true, expires => t.clone(), files => 0,
+                updated => (),
+            },
+        ];
+        let mine = context! {
+            rows => rows,
+            counts => context! { all => 60, files => 20, notes => 20, links => 20 },
+            files_total => "60 KB", q => "", q_param => "",
+            page => 2, pages => 3, first => 26, last => 50, total => 60,
+        };
+        let page = templates::render("index.html", context! { signed_in => "bob", mine => mine });
+        // One table, rows in the order given, each labelled with its kind.
+        assert_eq!(page.matches("<tbody>").count(), 1);
+        let (l, n, f) = (
+            page.find(r#"<span class="tag">short link</span>"#).unwrap(),
+            page.find(r#"<span class="tag">note</span>"#).unwrap(),
+            page.find(r#"<span class="tag">file</span>"#).unwrap(),
+        );
+        assert!(l < n && n < f);
+        assert!(!page.contains("tab="));
+        assert!(page.contains(r#"href="https:&#x2f;&#x2f;example.com&#x2f;""#));
+        assert!(page.contains("and the 2 files in it"));
+        assert!(page.contains("with <a href=\"/Note\">Note</a>"));
+        assert!(page.contains(r#"<a rel="next" href="/my?page=3">"#));
+        assert!(page.contains(r#"href="/my?page=1">"#));
+        assert!(page.contains("26–50 of 60"));
     }
 
     #[test]

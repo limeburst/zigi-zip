@@ -17,10 +17,6 @@ th, td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid col
 td.wrap { white-space: normal; word-break: break-all; }
 th { font-weight: 600; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-.tabs { display: flex; gap: 0.25rem; margin: 2rem 0 0.75rem; border-bottom: 1px solid color-mix(in srgb, currentColor 20%, transparent); flex-wrap: wrap; }
-.tabs a { padding: 0.5rem 0.75rem; text-decoration: none; color: inherit; opacity: 0.6; border-bottom: 2px solid transparent; margin-bottom: -1px; }
-.tabs a[aria-current] { opacity: 1; font-weight: 600; border-bottom-color: currentColor; }
-.tabs .count { font-weight: 400; opacity: 0.7; font-size: 0.85rem; }
 form.inline { display: inline; margin: 0; padding: 0; border: 0; }
 form.inline button { padding: 0.15rem 0.5rem; font-size: 0.8rem; }
 td.act { text-align: right; }
@@ -96,92 +92,66 @@ form.search input[type=search] { flex: 1 1 16rem; min-width: 0; padding: 0.5rem;
 {% macro at(t) %}<time datetime="{{ t.iso }}" title="{{ t.text }}">{{ t.text }}</time>{% endmacro %}
 {% if deleted %}<p class="hint" role="status">deleted {{ deleted }}</p>{% endif %}
 {% if expiry %}<p class="hint" role="status">changed when {{ expiry }} expires</p>{% endif %}
-<nav class="tabs" aria-label="my stuff">
-  <a href="/my?tab=files"{% if mine.tab == "files" %} aria-current="page"{% endif %}>files <span class="count">{{ mine.counts.files }}</span></a>
-  <a href="/my?tab=notes"{% if mine.tab == "notes" %} aria-current="page"{% endif %}>notes <span class="count">{{ mine.counts.notes }}</span></a>
-  <a href="/my?tab=links"{% if mine.tab == "links" %} aria-current="page"{% endif %}>short links <span class="count">{{ mine.counts.links }}</span></a>
-</nav>
+<h2>my stuff <span class="count">{{ mine.counts.files }} files · {{ mine.counts.notes }} notes · {{ mine.counts.links }} short links</span></h2>
 
-{% if mine.tab == "files" %}
-{% if mine.counts.files %}
+{% if mine.counts.all %}
 <form class="search" method="get" action="/my" role="search">
-  <input type="hidden" name="tab" value="files">
-  <input type="search" name="q" value="{{ mine.q }}" placeholder="search by filename or code" aria-label="search your files">
+  <input type="search" name="q" value="{{ mine.q }}" placeholder="search by code, filename or destination" aria-label="search your stuff">
   <button type="submit">search</button>
-  {% if mine.q %}<a href="/my?tab=files">clear</a>{% endif %}
+  {% if mine.q %}<a href="/my">clear</a>{% endif %}
 </form>
 {% endif %}
 {% if mine.rows %}
-{% if mine.q %}<p class="hint">{{ mine.total }} of {{ mine.counts.files }} files match “{{ mine.q }}”</p>
-{% else %}<p class="hint">{{ mine.counts.files }} files · {{ mine.files_total }} in all</p>{% endif %}
+{% if mine.q %}<p class="hint">{{ mine.total }} of {{ mine.counts.all }} match “{{ mine.q }}”</p>
+{% elif mine.counts.files %}<p class="hint">files take {{ mine.files_total }} in all</p>{% endif %}
 <div class="scroll"><table>
-  <thead><tr><th>filename</th><th>code</th><th class="num">size</th><th>uploaded</th><th>expires</th><th>in note</th><th></th></tr></thead>
+  <thead><tr><th>kind</th><th>code</th><th>what</th><th class="num">size</th><th>made</th><th>expires</th><th></th></tr></thead>
   <tbody>
-  {% for f in mine.rows %}
+  {% for r in mine.rows %}
     <tr>
-      <td class="wrap"><a href="/{{ f.code }}">{{ f.name }}</a>{% if f.via_link %} <span class="tag" title="uploaded by someone with the note's link">via link</span>{% endif %}</td>
-      <td><a href="/{{ f.code }}">{{ f.code }}</a></td>
-      <td class="num">{{ f.size }}</td>
-      <td>{{ at(f.at) }}</td>
-      <td>{% if f.note %}{% if f.expires %}{{ at(f.expires) }}{% else %}never{% endif %} <span class="hint" title="files in a note expire with it">with <a href="/{{ f.note }}">{{ f.note }}</a></span>{% else %}<form class="inline expire" method="post" action="/my/expire">{% if f.expires %}{{ at(f.expires) }}{% else %}never{% endif %}
-        <input type="hidden" name="code" value="{{ f.code }}"><input type="hidden" name="tab" value="files"><input type="hidden" name="page" value="{{ mine.page }}">
-        <select name="expires" aria-label="when {{ f.code }} expires">{{ expiry_options() }}</select><button type="submit">set</button></form>{% endif %}</td>
-      <td>{% if f.note %}<a href="/{{ f.note }}">{{ f.note }}</a>{% endif %}</td>
-      <td class="act"><a href="/{{ f.code }}?download" download>download</a> <form class="inline" method="post" action="/my/delete" data-confirm="delete {{ f.name }} ({{ f.code }})? its link stops working. this can't be undone."><input type="hidden" name="code" value="{{ f.code }}"><input type="hidden" name="tab" value="{{ mine.tab }}"><input type="hidden" name="page" value="{{ mine.page }}"><input type="hidden" name="q" value="{{ mine.q }}"><button type="submit">delete</button></form></td>
+    {% if r.kind == "file" %}
+      <td><span class="tag">file</span></td>
+      <td><a href="/{{ r.code }}">{{ r.code }}</a></td>
+      <td class="wrap"><a href="/{{ r.code }}">{{ r.name }}</a>{% if r.via_link %} <span class="tag" title="uploaded by someone with the note's link">via link</span>{% endif %}{% if r.note %} <span class="hint">in note <a href="/{{ r.note }}">{{ r.note }}</a></span>{% endif %}</td>
+      <td class="num">{{ r.size }}</td>
+      <td>{{ at(r.at) }}</td>
+      <td>{% if r.note %}{% if r.expires %}{{ at(r.expires) }}{% else %}never{% endif %} <span class="hint" title="files in a note expire with it">with <a href="/{{ r.note }}">{{ r.note }}</a></span>{% else %}<form class="inline expire" method="post" action="/my/expire">{% if r.expires %}{{ at(r.expires) }}{% else %}never{% endif %}
+        <input type="hidden" name="code" value="{{ r.code }}"><input type="hidden" name="page" value="{{ mine.page }}"><input type="hidden" name="q" value="{{ mine.q }}">
+        <select name="expires" aria-label="when {{ r.code }} expires">{{ expiry_options() }}</select><button type="submit">set</button></form>{% endif %}</td>
+      <td class="act"><a href="/{{ r.code }}?download" download>download</a> <form class="inline" method="post" action="/my/delete" data-confirm="delete {{ r.name }} ({{ r.code }})? its link stops working. this can't be undone."><input type="hidden" name="code" value="{{ r.code }}"><input type="hidden" name="page" value="{{ mine.page }}"><input type="hidden" name="q" value="{{ mine.q }}"><button type="submit">delete</button></form></td>
+    {% elif r.kind == "note" %}
+      <td><span class="tag">note</span></td>
+      <td><a href="/{{ r.code }}">{{ r.code }}</a></td>
+      <td class="wrap"><span class="hint">{% if r.files == 1 %}1 file · {% elif r.files %}{{ r.files }} files · {% endif %}last edited {{ at(r.updated) }}</span></td>
+      <td class="num"></td>
+      <td>{{ at(r.at) }}</td>
+      <td><form class="inline expire" method="post" action="/my/expire">{% if r.expires %}{{ at(r.expires) }}{% else %}never{% endif %}{% if r.files %} <span class="hint">with its files</span>{% endif %}
+        <input type="hidden" name="code" value="{{ r.code }}"><input type="hidden" name="page" value="{{ mine.page }}"><input type="hidden" name="q" value="{{ mine.q }}">
+        <select name="expires" aria-label="when note {{ r.code }} and its files expire">{{ expiry_options() }}</select><button type="submit">set</button></form></td>
+      <td class="act"><form class="inline" method="post" action="/my/delete" data-confirm="delete note {{ r.code }} and its text{% if r.files == 1 %}, and the file in it{% elif r.files %}, and the {{ r.files }} files in it{% endif %}? {% if r.files %}their links stop working. {% endif %}this can't be undone."><input type="hidden" name="code" value="{{ r.code }}"><input type="hidden" name="page" value="{{ mine.page }}"><input type="hidden" name="q" value="{{ mine.q }}"><button type="submit">delete</button></form></td>
+    {% else %}
+      <td><span class="tag">short link</span></td>
+      <td><a href="/{{ r.code }}">{{ r.code }}</a></td>
+      <td class="wrap">→ <a href="{{ r.name }}" rel="noopener noreferrer">{{ r.name }}</a></td>
+      <td class="num"></td>
+      <td>{{ at(r.at) }}</td>
+      <td><form class="inline expire" method="post" action="/my/expire">{% if r.expires %}{{ at(r.expires) }}{% else %}never{% endif %}
+        <input type="hidden" name="code" value="{{ r.code }}"><input type="hidden" name="page" value="{{ mine.page }}"><input type="hidden" name="q" value="{{ mine.q }}">
+        <select name="expires" aria-label="when {{ r.code }} expires">{{ expiry_options() }}</select><button type="submit">set</button></form></td>
+      <td class="act"><form class="inline" method="post" action="/my/delete" data-confirm="delete short link {{ r.code }}? it stops redirecting. this can't be undone."><input type="hidden" name="code" value="{{ r.code }}"><input type="hidden" name="page" value="{{ mine.page }}"><input type="hidden" name="q" value="{{ mine.q }}"><button type="submit">delete</button></form></td>
+    {% endif %}
     </tr>
   {% endfor %}
   </tbody>
 </table></div>
-{% elif mine.q %}<p class="hint">no files match “{{ mine.q }}”</p>
-{% else %}<p class="hint">nothing uploaded yet</p>{% endif %}
-
-{% elif mine.tab == "notes" %}
-{% if mine.rows %}
-<div class="scroll"><table>
-  <thead><tr><th>code</th><th class="num">files</th><th>last edited</th><th>created</th><th>expires, with its files</th><th></th></tr></thead>
-  <tbody>
-  {% for n in mine.rows %}
-    <tr>
-      <td><a href="/{{ n.code }}">{{ n.code }}</a></td>
-      <td class="num">{{ n.files or "" }}</td>
-      <td>{{ at(n.updated) }}</td>
-      <td>{{ at(n.created) }}</td>
-      <td><form class="inline expire" method="post" action="/my/expire">{% if n.expires %}{{ at(n.expires) }}{% else %}never{% endif %}
-        <input type="hidden" name="code" value="{{ n.code }}"><input type="hidden" name="tab" value="notes"><input type="hidden" name="page" value="{{ mine.page }}">
-        <select name="expires" aria-label="when note {{ n.code }} and its files expire">{{ expiry_options() }}</select><button type="submit">set</button></form></td>
-      <td class="act"><form class="inline" method="post" action="/my/delete" data-confirm="delete note {{ n.code }} and its text{% if n.files == 1 %}, and the file in it{% elif n.files %}, and the {{ n.files }} files in it{% endif %}? {% if n.files %}their links stop working. {% endif %}this can't be undone."><input type="hidden" name="code" value="{{ n.code }}"><input type="hidden" name="tab" value="{{ mine.tab }}"><input type="hidden" name="page" value="{{ mine.page }}"><button type="submit">delete</button></form></td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table></div>
-{% else %}<p class="hint">no notes yet</p>{% endif %}
-
-{% else %}
-{% if mine.rows %}
-<div class="scroll"><table>
-  <thead><tr><th>code</th><th>goes to</th><th>created</th><th>expires</th><th></th></tr></thead>
-  <tbody>
-  {% for s in mine.rows %}
-    <tr>
-      <td><a href="/{{ s.code }}">{{ s.code }}</a></td>
-      <td class="wrap"><a href="{{ s.destination }}" rel="noopener noreferrer">{{ s.destination }}</a></td>
-      <td>{{ at(s.at) }}</td>
-      <td><form class="inline expire" method="post" action="/my/expire">{% if s.expires %}{{ at(s.expires) }}{% else %}never{% endif %}
-        <input type="hidden" name="code" value="{{ s.code }}"><input type="hidden" name="page" value="{{ mine.page }}">
-        <select name="expires" aria-label="when {{ s.code }} expires">{{ expiry_options() }}</select><button type="submit">set</button></form></td>
-      <td class="act"><form class="inline" method="post" action="/my/delete" data-confirm="delete short link {{ s.code }}? it stops redirecting. this can't be undone."><input type="hidden" name="code" value="{{ s.code }}"><input type="hidden" name="tab" value="{{ mine.tab }}"><input type="hidden" name="page" value="{{ mine.page }}"><button type="submit">delete</button></form></td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table></div>
-{% else %}<p class="hint">no short links yet</p>{% endif %}
-{% endif %}
+{% elif mine.q %}<p class="hint">nothing matches “{{ mine.q }}”</p>
+{% else %}<p class="hint">nothing here yet: uploads, notes and short links you make show up here</p>{% endif %}
 
 {% if mine.pages > 1 %}
 <nav class="pager" aria-label="pages">
-  {% if mine.page > 1 %}<a href="/my?tab={{ mine.tab }}&amp;page={{ mine.page - 1 }}{{ mine.q_param }}">← newer</a>{% else %}<span></span>{% endif %}
+  {% if mine.page > 1 %}<a href="/my?page={{ mine.page - 1 }}{{ mine.q_param }}">← newer</a>{% else %}<span></span>{% endif %}
   <span class="hint">{{ mine.first }}–{{ mine.last }} of {{ mine.total }}</span>
-  {% if mine.page < mine.pages %}<a rel="next" href="/my?tab={{ mine.tab }}&amp;page={{ mine.page + 1 }}{{ mine.q_param }}">older →</a>{% else %}<span></span>{% endif %}
+  {% if mine.page < mine.pages %}<a rel="next" href="/my?page={{ mine.page + 1 }}{{ mine.q_param }}">older →</a>{% else %}<span></span>{% endif %}
 </nav>
 {% endif %}
 {% endif %}
