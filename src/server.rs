@@ -1824,9 +1824,8 @@ async fn discard(s: &Option<Spooled>) {
 
 // ---------- files in a note ----------
 
-/// Per-file cap on uploads made through a note's link without a password.
-const LINK_UPLOAD_MAX_FILE: i64 = 25 * 1024 * 1024;
-/// Cap on everything uploaded that way into one note.
+/// Cap on everything uploaded through a note's link without a password into
+/// one note. Single files have no cap of their own beyond what's left of it.
 const LINK_UPLOAD_MAX_TOTAL: i64 = 500 * 1024 * 1024;
 
 struct Note {
@@ -1933,7 +1932,6 @@ async fn note_files(
             "can_delete_note": can_delete_note,
             "open_uploads": note.open_uploads,
             "expires_at": note.expires_at.map(|t| t.to_rfc3339()),
-            "max_file": LINK_UPLOAD_MAX_FILE,
             "files": files,
         })),
     )
@@ -2029,7 +2027,7 @@ async fn note_upload_inner(
                             "this note is full for uploads without a password (500 MB)",
                         );
                     }
-                    Some(LINK_UPLOAD_MAX_FILE.min(left))
+                    Some(left)
                 } else {
                     None
                 };
@@ -2039,7 +2037,7 @@ async fn note_upload_inner(
                     Err(SpoolError::TooLarge) => {
                         return json_err(
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            "too large: without a password, files are capped at 25 MB each and 500 MB per note",
+                            "too large: without a password, a note takes up to 500 MB of uploads in all",
                         )
                     }
                     Err(SpoolError::Io(m)) => {
