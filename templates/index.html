@@ -8,6 +8,7 @@ fieldset input[type=password], fieldset input[type=url], fieldset input[type=fil
 .error { color: #c00; }
 .result { padding: 1rem; margin-bottom: 1rem; border: 1px solid currentColor; }
 .result p { margin: 0 0 0.5rem; }
+.result button.copy { padding: 0.15rem 0.5rem; font-size: 0.8rem; margin-left: 0.25rem; }
 .qr { display: block; width: 180px; height: 180px; }
 .qr svg { width: 100%; height: 100%; }
 h2 { margin-top: 2rem; }
@@ -41,7 +42,7 @@ form.search input[type=search] { flex: 1 1 16rem; min-width: 0; padding: 0.5rem;
 
 {% if result_url %}
 <div class="result">
-  <p>{{ result_kind }}: <a href="{{ result_url }}">{{ result_url }}</a></p>
+  <p>{{ result_kind }}: <a href="{{ result_url }}">{{ result_url }}</a> <button type="button" class="copy" data-copy="{{ result_url }}" hidden>copy link</button></p>
   {% if result_destination %}<p class="hint">→ {{ result_destination }}</p>{% endif %}
   {% if result_code %}
   <form class="inline expire" method="post" action="/my/expire">
@@ -186,6 +187,34 @@ form.search input[type=search] { flex: 1 1 16rem; min-width: 0; padding: 0.5rem;
 {% endif %}
 
 <script>
+// Copy buttons put their link on the clipboard. Hidden without script.
+document.querySelectorAll('button[data-copy]').forEach(function (b) {
+  b.hidden = false;
+  const label = b.textContent;
+  let timer;
+  b.addEventListener('click', async function () {
+    const text = b.dataset.copy;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch (err) {
+      // No clipboard API (plain http, older browsers): copy a selection instead.
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.append(ta);
+      ta.select();
+      try { ok = document.execCommand('copy'); } catch (e) {}
+      ta.remove();
+    }
+    b.textContent = ok ? 'copied' : 'copy failed';
+    clearTimeout(timer);
+    timer = setTimeout(function () { b.textContent = label; }, 1500);
+  });
+});
 // Enter in the URL box shortens rather than hitting the form's first
 // button (upload); picking a file uploads it right away.
 document.getElementById('url').addEventListener('keydown', function (e) {
