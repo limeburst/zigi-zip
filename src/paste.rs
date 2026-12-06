@@ -1,9 +1,9 @@
 use anyhow::Result;
-use axum::extract::ws::{Message as WsMessage, WebSocket};
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket};
 use bytes::Bytes;
 use sqlx::PgPool;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 use yrs::{
     sync::{
         protocol::MSG_SYNC_UPDATE, Awareness, DefaultProtocol, Message, MessageReader, Protocol,
@@ -22,7 +22,12 @@ pub struct PasteDoc {
     pub awareness: Arc<Awareness>,
     pub tx: broadcast::Sender<Bytes>,
     pub dirty: Arc<Notify>,
+    /// Set once the note is deleted: open sockets close, saving stops.
+    closed: watch::Sender<bool>,
 }
+
+/// The WebSocket close code that tells an editor its note was deleted.
+pub const CLOSE_DELETED: u16 = 4404;
 
 impl PasteDoc {
     /// Tell every connected client that the note's file list changed, by
@@ -57,6 +62,14 @@ impl Registry {
         self.inner.lock().await.get(&link_id).cloned()
     }
 
+    /// The note is gone: forget its doc and close every socket on it, with
+    /// [`CLOSE_DELETED`], so open editors can say so instead of reconnecting.
+    pub async fn close(&self, link_id: i64) {
+        if let Some(doc) = self.inner.lock().await.remove(&link_id) {
+            doc.closed.send_replace(true);
+        }
+    }
+
     pub async fn get_or_load(&self, pool: &PgPool, link_id: i64) -> Result<Arc<PasteDoc>> {
         let mut guard = self.inner.lock().await;
         if let Some(d) = guard.get(&link_id) {
@@ -77,12 +90,14 @@ impl Registry {
         let awareness = Arc::new(Awareness::new(doc));
         let (tx, _) = broadcast::channel::<Bytes>(128);
         let dirty = Arc::new(Notify::new());
+        let (closed, mut closed_rx) = watch::channel(false);
 
         let paste = Arc::new(PasteDoc {
             link_id,
             awareness: awareness.clone(),
             tx: tx.clone(),
             dirty: dirty.clone(),
+            closed,
         });
 
         // Debounced persistence task.
@@ -91,8 +106,15 @@ impl Registry {
         let dirty2 = dirty.clone();
         tokio::spawn(async move {
             loop {
-                dirty2.notified().await;
+                tokio::select! {
+                    _ = dirty2.notified() => {}
+                    // Deleted: nothing left to save to.
+                    _ = closed_rx.changed() => break,
+                }
                 tokio::time::sleep(Duration::from_secs(3)).await;
+                if *closed_rx.borrow() {
+                    break;
+                }
                 let encoded = aw2
                     .doc()
                     .transact()
@@ -117,6 +139,11 @@ impl Registry {
 
 pub async fn handle_ws(mut ws: WebSocket, paste: Arc<PasteDoc>) {
     let mut rx = paste.tx.subscribe();
+    let mut closed = paste.closed.subscribe();
+    if *closed.borrow_and_update() {
+        let _ = ws.send(close_deleted()).await;
+        return;
+    }
 
     // Initial handshake: send our SyncStep1 and an awareness snapshot.
     {
@@ -149,6 +176,10 @@ pub async fn handle_ws(mut ws: WebSocket, paste: Arc<PasteDoc>) {
                     _ => {}
                 }
             }
+            _ = closed.changed() => {
+                let _ = ws.send(close_deleted()).await;
+                break;
+            }
             bcast = rx.recv() => {
                 match bcast {
                     Ok(bytes) => {
@@ -166,6 +197,13 @@ pub async fn handle_ws(mut ws: WebSocket, paste: Arc<PasteDoc>) {
             }
         }
     }
+}
+
+fn close_deleted() -> WsMessage {
+    WsMessage::Close(Some(CloseFrame {
+        code: CLOSE_DELETED,
+        reason: "deleted".into(),
+    }))
 }
 
 async fn handle_incoming(

@@ -111,6 +111,7 @@ pub async fn run(cfg: Config, pool: PgPool) -> Result<()> {
         )
         .route("/:code/settings", axum::routing::post(note_settings))
         .route("/:code/files/delete", axum::routing::post(note_file_delete))
+        .route("/:code/delete", axum::routing::post(note_delete))
         .route("/:code/:rest", get(dispatch_code_with_rest))
         .with_state(state);
 
@@ -374,6 +375,10 @@ async fn delete_one_link(st: &AppState, code: &str) -> anyhow::Result<String> {
         .bind(link_id)
         .execute(&st.pool)
         .await?;
+    if kind == links::KIND_CODE {
+        // Anyone with the note open is told it went, rather than editing on.
+        st.pastes.close(link_id).await;
+    }
     if let Some(key) = object_key {
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM files WHERE object_key = $1")
             .bind(&key)
@@ -1908,6 +1913,7 @@ async fn note_files(
     let can_manage = me
         .as_ref()
         .is_some_and(|m| note.owner == Some(m.id) || m.is_admin);
+    let can_delete_note = may_delete_note(note.owner, me.as_ref().map(|m| m.id));
     let files: Vec<_> = files
         .into_iter()
         .map(|(code, name, size, at, by)| {
@@ -1924,6 +1930,7 @@ async fn note_files(
         Json(json!({
             "signed_in": me.map(|m| m.label),
             "can_manage": can_manage,
+            "can_delete_note": can_delete_note,
             "open_uploads": note.open_uploads,
             "expires_at": note.expires_at.map(|t| t.to_rfc3339()),
             "max_file": LINK_UPLOAD_MAX_FILE,
@@ -2204,6 +2211,44 @@ async fn note_file_delete(
     }
     notify_files_changed(&st, note.link_id).await;
     reply(Json(json!({ "deleted": form.file })).into_response())
+}
+
+/// Whether `me` may delete a note from its editor: only its owner, signed in.
+/// A note made without a password has no owner, so nobody can, there.
+fn may_delete_note(owner: Option<i64>, me: Option<i64>) -> bool {
+    owner.is_some() && owner == me
+}
+
+/// Owner-only: delete the note and the files in it, as "my stuff" does. Open
+/// editors are disconnected with word that it went; the deleter is told where
+/// to go next.
+async fn note_delete(
+    State(st): State<AppState>,
+    AxPath(code): AxPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let note = match note_by_code(&st.pool, &code).await {
+        Ok(Some(n)) => n,
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "not found"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")),
+    };
+    let me = match session::current(&st.pool, &headers).await {
+        Ok(m) => m,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("auth: {e}")),
+    };
+    let Some(me) = me else {
+        return json_err(StatusCode::UNAUTHORIZED, "sign in to delete this note");
+    };
+    if !may_delete_note(note.owner, Some(me.id)) {
+        return json_err(StatusCode::FORBIDDEN, "only the note's owner can delete it");
+    }
+    let msg = match delete_link(&st, &code).await {
+        Ok(m) => m,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("delete: {e}")),
+    };
+    let deleted = percent_encoding::utf8_percent_encode(&code, percent_encoding::NON_ALPHANUMERIC);
+    Json(json!({ "deleted": msg, "to": format!("/my?tab=notes&deleted={deleted}") }))
+        .into_response()
 }
 
 fn qr_svg(url: &str) -> Option<String> {
@@ -2511,6 +2556,15 @@ async fn docs(State(st): State<AppState>, headers: HeaderMap) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_owner_may_delete_a_note() {
+        assert!(may_delete_note(Some(7), Some(7)));
+        assert!(!may_delete_note(Some(7), Some(8)), "someone else");
+        assert!(!may_delete_note(Some(7), None), "not signed in");
+        assert!(!may_delete_note(None, Some(7)), "a note with no owner");
+        assert!(!may_delete_note(None, None));
+    }
 
     #[test]
     fn search_param_is_trimmed_and_encoded() {

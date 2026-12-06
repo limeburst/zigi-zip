@@ -47,6 +47,10 @@ a.code { text-decoration: none; font-weight: 600; }
   border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); }
 #files .owner label { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; }
 #files-msg { white-space: pre-line; word-break: break-all; }
+#delete-note { align-self: flex-start; }
+#gone { padding: 0.5rem 0.75rem; font-size: 0.85rem;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent); }
 #files-msg:empty { display: none; }
 @media (max-width: 720px) {
   #main { flex-direction: column; }
@@ -63,6 +67,8 @@ a.code { text-decoration: none; font-weight: 600; }
   <span id="lang">detecting…</span>
   <span id="status">connecting…</span>
 </div>
+<div id="gone" role="alert" hidden><span id="gone-msg"></span>
+  what's left here is a read-only copy: copy anything you need. <a href="/">front page</a></div>
 <div id="main">
   <div id="editor"></div>
   <aside id="files" aria-label="files">
@@ -92,6 +98,7 @@ a.code { text-decoration: none; font-weight: 600; }
           <option value="never">never</option>
         </select></label>
       <p id="expires-hint" class="hint"></p>
+      <button type="button" id="delete-note" hidden>delete this note</button>
     </div>
   </aside>
 </div>
@@ -115,6 +122,25 @@ a.code { text-decoration: none; font-weight: 600; }
   // Set once the server says this browser is signed in: no password needed.
   let signedIn = null;
   let canManage = false;
+  let fileCount = 0;
+  // Set once this note is deleted (or found gone): the panel stops working.
+  let gone = false;
+  let deleting = false;
+
+  // The note went away under us: say so, freeze the panel, and tell the
+  // editor (a separate script) to stop reconnecting and go read-only.
+  function noteGone(text) {
+    if (gone) return;
+    gone = true;
+    window.zigiGone = true;
+    if (deleting) return; // we deleted it, and are on our way out
+    $('gone-msg').textContent = text;
+    $('gone').hidden = false;
+    document.querySelectorAll('#files input, #files select, #files button')
+      .forEach((el) => { el.disabled = true; });
+    window.dispatchEvent(new Event('zigi-note-gone'));
+  }
+  window.zigiNoteGone = noteGone;
 
   function fmtSize(b) {
     if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
@@ -148,7 +174,9 @@ a.code { text-decoration: none; font-weight: 600; }
 
   async function refresh() {
     try {
+      if (gone) return;
       const r = await fetch('/' + code + '/files', { cache: 'no-store' });
+      if (r.status === 404) { noteGone('this note is gone: deleted, or past its expiry.'); return; }
       if (!r.ok) return;
       const data = await r.json();
       openUploads = !!data.open_uploads;
@@ -178,6 +206,8 @@ a.code { text-decoration: none; font-weight: 600; }
         tr.append(c1, c2, c3, c4);
         return tr;
       }));
+      fileCount = data.files.length;
+      $('delete-note').hidden = !data.can_delete_note;
       $('file-count').textContent = data.files.length;
       $('file-table').hidden = data.files.length === 0;
       $('files-empty').hidden = data.files.length > 0;
@@ -307,6 +337,26 @@ a.code { text-decoration: none; font-weight: 600; }
     }
   });
 
+  $('delete-note').addEventListener('click', async () => {
+    const files = fileCount === 0 ? '' : fileCount === 1 ? ' and the file in it' : ' and the ' + fileCount + ' files in it';
+    if (!confirm('delete this note (' + code + ')' + files + '? anyone editing it is disconnected. this can\'t be undone.')) return;
+    const btn = $('delete-note');
+    btn.disabled = true;
+    deleting = true;
+    msg.textContent = 'deleting…';
+    try {
+      const r = await fetch('/' + code + '/delete', { method: 'POST' });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { deleting = false; msg.textContent = data.error || ('error ' + r.status); return; }
+      location.href = data.to || '/';
+    } catch (e) {
+      deleting = false;
+      msg.textContent = 'could not delete the note';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   showOpen();
   refresh();
 })();
@@ -362,7 +412,13 @@ a.code { text-decoration: none; font-weight: 600; }
     // setting changes; reload the panel when it does.
     ydoc.getMap('zigi').observe(() => window.zigiFilesRefresh && window.zigiFilesRefresh());
     provider.on('connection-error', (e) => { setStatus('error'); console.error('ws error', e); });
-    provider.on('connection-close', () => setStatus('disconnected'));
+    provider.on('connection-close', (ev) => {
+      setStatus('disconnected');
+      // 4404: the server closed it because the note was deleted. Any other
+      // close, check whether the note is still there before reconnecting on.
+      if (ev && ev.code === 4404) window.zigiNoteGone('this note was deleted by its owner.');
+      else if (window.zigiFilesRefresh) window.zigiFilesRefresh();
+    });
     provider.ws && (provider.ws.onerror = (e) => console.error('ws onerror', e));
 
     const editor = monaco.editor.create(document.getElementById('editor'), {
@@ -401,9 +457,17 @@ a.code { text-decoration: none; font-weight: 600; }
       // The binding's setValue re-picks the platform default EOL when the
       // text has no line breaks yet.
       model.setEOL(LF);
-      editor.updateOptions({ readOnly: false });
+      editor.updateOptions({ readOnly: !!window.zigiGone });
     }
     if (provider.synced) bind(); else provider.once('sync', bind);
+
+    function onGone() {
+      provider.disconnect(); // stops y-websocket's reconnect loop
+      editor.updateOptions({ readOnly: true });
+      setStatus('deleted');
+    }
+    window.addEventListener('zigi-note-gone', onGone);
+    if (window.zigiGone) onGone();
 
     // Language detection loads lazily; if it fails, editor still works.
     const langMap = {
