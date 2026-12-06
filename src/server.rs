@@ -2247,8 +2247,7 @@ async fn note_delete(
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("delete: {e}")),
     };
     let deleted = percent_encoding::utf8_percent_encode(&code, percent_encoding::NON_ALPHANUMERIC);
-    Json(json!({ "deleted": msg, "to": format!("/my?deleted={deleted}") }))
-        .into_response()
+    Json(json!({ "deleted": msg, "to": format!("/my?deleted={deleted}") })).into_response()
 }
 
 fn qr_svg(url: &str) -> Option<String> {
